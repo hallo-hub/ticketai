@@ -1,0 +1,221 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// TICKETS
+// ─────────────────────────────────────────────────────────────────────────
+
+enum TicketType {
+  HIGH_TEAM
+  ALLGEMEINER_SUPPORT
+  TEAM_BESCHWERDE
+  WAFFENSCHEIN
+  CREATOR
+  PARTNERSCHAFT
+  TEAM_BEWERBUNG
+  ENTBANNUNGSANTRAG
+  REPORT
+  EINSPRUCH
+  FRAKTION
+}
+
+enum TicketStatus {
+  OPEN
+  CLAIMED
+  CLOSED
+}
+
+enum AiMode {
+  AI_ONLY
+  TEAM_ONLY
+  ASSIST
+}
+
+model Ticket {
+  id            String       @id @default(cuid())
+  type          TicketType
+  channelId     String       @unique
+  guildId       String
+  creatorId     String
+  status        TicketStatus @default(OPEN)
+  aiMode        AiMode       @default(ASSIST)
+  claimedById   String?
+  formData      Json? // strukturierte Formulardaten je Ticket-Typ
+  createdAt     DateTime     @default(now())
+  closedAt      DateTime?
+  closeReason   String?
+
+  messages         TicketMessage[]
+  memory           TicketMemory?
+  learningSuggests TrainingSuggestion[]
+  logs             AuditLog[]
+
+  @@index([guildId, type])
+  @@index([status])
+}
+
+model TicketMessage {
+  id         String   @id @default(cuid())
+  ticketId   String
+  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId   String
+  authorType String // "user" | "ai" | "staff"
+  content    String
+  createdAt  DateTime @default(now())
+
+  @@index([ticketId, createdAt])
+}
+
+// Kurzzeit-/Langzeit-Gedächtnis pro Ticket (siehe src/ai/memory)
+model TicketMemory {
+  id               String   @id @default(cuid())
+  ticketId         String   @unique
+  ticket           Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  summary          String? // automatisch erzeugte laufende Zusammenfassung
+  keyFacts         Json? // wichtige extrahierte Fakten
+  openQuestions    Json?
+  decisions        Json?
+  lastSummarizedAt DateTime?
+  updatedAt        DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// WISSENSDATENBANK (RAG) - getrennt vom Training
+// ─────────────────────────────────────────────────────────────────────────
+
+model KnowledgeEntry {
+  id         String   @id @default(cuid())
+  title      String
+  category   String
+  content    String
+  tags       String[]
+  source     String?
+  authorId   String
+  version    Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  // pgvector-Spalte wird per raw SQL migration ergänzt (Unsupported in Prisma-Typing):
+  // embedding vector(1024)
+
+  @@index([category])
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// TRAININGSDATEN (versioniert, freigabepflichtig)
+// ─────────────────────────────────────────────────────────────────────────
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EDITED
+}
+
+// Von der KI vorgeschlagene Lernbeispiele aus abgeschlossenen Tickets
+// (fließen NIEMALS automatisch ins Training)
+model TrainingSuggestion {
+  id            String         @id @default(cuid())
+  ticketId      String?
+  ticket        Ticket?        @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  question      String
+  suggestedAnswer String
+  category      String
+  tags          String[]
+  status        ApprovalStatus @default(PENDING)
+  reviewedById  String?
+  reviewNote    String?
+  createdAt     DateTime       @default(now())
+  reviewedAt    DateTime?
+}
+
+// Final freigegebenes, versioniertes Trainingsbeispiel
+model TrainingExample {
+  id          String   @id @default(cuid())
+  category    String
+  question    String
+  idealAnswer String
+  tags        String[]
+  creatorId   String // Teammitglied, das freigegeben hat
+  datasetVersion Int
+  status      ApprovalStatus @default(APPROVED)
+  createdAt   DateTime @default(now())
+
+  @@index([datasetVersion])
+  @@index([category])
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// MODELLVERSIONEN / TRAININGSLÄUFE
+// ─────────────────────────────────────────────────────────────────────────
+
+enum TrainingRunStatus {
+  QUEUED
+  RUNNING
+  EVALUATING
+  SUCCEEDED
+  FAILED
+  ROLLED_BACK
+}
+
+model ModelVersion {
+  id                String            @id @default(cuid())
+  versionLabel      String            @unique // z.B. "AI v1.2"
+  baseModel         String // z.B. "mistral-7b-instruct-v0.3"
+  datasetVersion    Int
+  trainingParams    Json
+  status            TrainingRunStatus @default(QUEUED)
+  evalScore         Float?
+  evalDetails       Json?
+  isProduction      Boolean           @default(false)
+  startedById       String
+  startedAt         DateTime          @default(now())
+  finishedAt        DateTime?
+  artifactPath      String? // Pfad/Referenz zum GGUF/Ollama-Modelfile
+  notes             String?
+
+  @@index([status])
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// PERMISSIONS / LOGGING / RATE LIMITS
+// ─────────────────────────────────────────────────────────────────────────
+
+model GuildConfig {
+  id                  String   @id @default(cuid())
+  guildId             String   @unique
+  categoryChannelIds  Json // { HIGH_TEAM: "id", ALLGEMEINER_SUPPORT: "id", ... }
+  panelChannelId      String?
+  panelMessageId      String?
+  permissionRoles     Json // { "ticket.view": ["roleId"], "training.approve": [...], ... }
+  retentionDays       Int      @default(90)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  guildId   String
+  action    String // z.B. "ticket.created", "ai.escalated", "training.run.started"
+  actorId   String?
+  ticketId  String?
+  ticket    Ticket?  @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  @@index([guildId, action])
+  @@index([createdAt])
+}
+
+model RateLimitBucket {
+  id         String   @id @default(cuid())
+  key        String   @unique // z.B. "ticket-create:userId" oder "ai-request:userId"
+  count      Int      @default(0)
+  windowFrom DateTime @default(now())
+}
